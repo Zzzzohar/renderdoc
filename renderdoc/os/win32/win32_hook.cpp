@@ -43,6 +43,155 @@
 std::map<void **, void *> s_InstalledHooks;
 Threading::CriticalSection installedLock;
 
+// === EAT (Export Address Table) hooking ===
+// Some applications (e.g. anti-debug bridges) resolve API addresses by manually walking the
+// target DLL's export table instead of using GetProcAddress or the import table. Those bypass
+// our normal IAT/GetProcAddress hooks. To catch them we also patch the export table entry of the
+// target module itself, so an EAT walk returns our hook.
+//
+// EAT entries are 32-bit RVAs relative to the module base. Our hook function lives in
+// rendertest.dll which may be further than 4GB away, so we can't store its address directly as an
+// RVA. Instead we allocate a small executable trampoline within +/-2GB of the target module and
+// point the EAT entry at the trampoline; the trampoline does an absolute jmp to the real hook.
+
+// remember patched EAT slots so we don't double-patch: maps slot address -> original RVA
+std::map<DWORD *, DWORD> s_InstalledEATHooks;
+
+// Allocate executable memory ABOVE moduleBase within a 32-bit RVA reach (< 4GB), so that an EAT
+// entry (an unsigned 32-bit RVA relative to the module base) can reference it. We use VirtualQuery
+// to walk free regions and VirtualAlloc to grab one.
+static void *AllocNearModule(byte *moduleBase, size_t size)
+{
+  uintptr_t base = (uintptr_t)moduleBase;
+
+  // EAT RVA is unsigned 32-bit: trampoline must be in [moduleBase, moduleBase + ~4GB).
+  // Keep a safety margin below 4GB.
+  const uintptr_t maxRVA = 0xF0000000ULL;
+  const uintptr_t granularity = 0x10000;    // VirtualAlloc allocation granularity (64KB)
+
+  uintptr_t addr = (base + granularity) & ~(granularity - 1);
+  uintptr_t limit = base + maxRVA;
+
+  while(addr < limit)
+  {
+    MEMORY_BASIC_INFORMATION mbi;
+    if(VirtualQuery((void *)addr, &mbi, sizeof(mbi)) == 0)
+      break;
+
+    if(mbi.State == MEM_FREE)
+    {
+      // align the candidate base up to allocation granularity inside this free region
+      uintptr_t candidate = ((uintptr_t)mbi.BaseAddress + granularity - 1) & ~(granularity - 1);
+
+      if(candidate >= limit)
+        break;
+
+      void *p = VirtualAlloc((void *)candidate, size, MEM_COMMIT | MEM_RESERVE,
+                             PAGE_EXECUTE_READWRITE);
+      if(p && (uintptr_t)p >= base && (uintptr_t)p < limit)
+        return p;
+      if(p)
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+
+    addr = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    // round up to granularity to keep progress
+    addr = (addr + granularity - 1) & ~(granularity - 1);
+  }
+
+  return NULL;
+}
+
+// Patch the export table of `module` so that the export named hook.function points at hook.hook.
+static void ApplyEATHook(FunctionHook &hook, HMODULE module)
+{
+  if(hook.hook == NULL)
+    return;
+
+  byte *base = (byte *)module;
+
+  PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
+  if(dos->e_magic != IMAGE_DOS_SIGNATURE)
+    return;
+
+  PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)(base + dos->e_lfanew);
+  if(nt->Signature != IMAGE_NT_SIGNATURE)
+    return;
+
+  DWORD expRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+  if(expRva == 0)
+    return;
+
+  IMAGE_EXPORT_DIRECTORY *exp = (IMAGE_EXPORT_DIRECTORY *)(base + expRva);
+  DWORD *funcs = (DWORD *)(base + exp->AddressOfFunctions);
+  DWORD *names = (DWORD *)(base + exp->AddressOfNames);
+  WORD *ords = (WORD *)(base + exp->AddressOfNameOrdinals);
+
+  for(DWORD i = 0; i < exp->NumberOfNames; i++)
+  {
+    const char *expName = (const char *)(base + names[i]);
+    if(strcmp(expName, hook.function.c_str()) != 0)
+      continue;
+
+    WORD ord = ords[i];
+    DWORD *slot = &funcs[ord];
+
+    // already patched?
+    {
+      SCOPED_LOCK(installedLock);
+      if(s_InstalledEATHooks.find(slot) != s_InstalledEATHooks.end())
+        return;
+    }
+
+    // build an absolute-jump trampoline near the module so it fits in a 32-bit RVA
+    // mov rax, <hook>; jmp rax    => 48 B8 <8 bytes> FF E0  (12 bytes)
+    byte *tramp = (byte *)AllocNearModule(base, 16);
+    if(tramp == NULL)
+    {
+      RDCERR("EAT hook: couldn't allocate trampoline near %p for %s", base, hook.function.c_str());
+      return;
+    }
+
+    tramp[0] = 0x48;    // REX.W
+    tramp[1] = 0xB8;    // mov rax, imm64
+    *(uint64_t *)(tramp + 2) = (uint64_t)hook.hook;
+    tramp[10] = 0xFF;    // jmp rax
+    tramp[11] = 0xE0;
+
+    int64_t rvaDelta = (int64_t)(tramp - base);
+    if(rvaDelta < 0 || rvaDelta > 0xFFFFFFFFLL)
+    {
+      RDCERR("EAT hook: trampoline RVA out of range for %s", hook.function.c_str());
+      VirtualFree(tramp, 0, MEM_RELEASE);
+      return;
+    }
+
+    DWORD newRva = (DWORD)rvaDelta;
+    DWORD oldProtection = 0;
+    if(!VirtualProtect(slot, sizeof(DWORD), PAGE_READWRITE, &oldProtection))
+    {
+      RDCERR("EAT hook: couldn't make EAT slot writable for %s", hook.function.c_str());
+      VirtualFree(tramp, 0, MEM_RELEASE);
+      return;
+    }
+
+    {
+      SCOPED_LOCK(installedLock);
+      s_InstalledEATHooks[slot] = *slot;
+    }
+
+    *slot = newRva;
+    VirtualProtect(slot, sizeof(DWORD), oldProtection, &oldProtection);
+
+#if ENABLED(VERBOSE_DEBUG_HOOK)
+    RDCDEBUG("EAT hooked %s in module %p -> trampoline %p (rva 0x%x)", hook.function.c_str(), base,
+             tramp, newRva);
+#endif
+    RDCLOG("EAT hooked export '%s' in module %p", hook.function.c_str(), base);
+    return;
+  }
+}
+
 bool ApplyHook(FunctionHook &hook, void **IATentry, bool &already)
 {
   DWORD oldProtection = PAGE_EXECUTE;
@@ -196,6 +345,35 @@ struct CachedHookData
     {
       if(!_stricmp(it->first.c_str(), modName))
       {
+        // Patch this module's own export table (EAT), so that callers who resolve API
+        // addresses by manually walking the export table (bypassing GetProcAddress and the
+        // import table) still end up calling our hook. This is needed for applications that use
+        // a custom export-table walker to defeat graphics debuggers (e.g. Wuthering Waves'
+        // D3D12Bridge / DXGIBridge FDefaultFunctions).
+        //
+        // This is done here (not only in the module==NULL first-time branch) because the target
+        // module (d3d12.dll/dxgi.dll) is often already loaded before we inject, so its module
+        // handle is set during hook registration and we'd otherwise never reach the first-time
+        // branch. ApplyEATHook has its own dedup guard so repeated calls are harmless.
+        //
+        // CRITICAL ORDERING: we must capture the real (original) function address into hook.orig
+        // BEFORE patching the EAT. Once the EAT is patched, GetProcAddress itself returns our
+        // trampoline, so filling orig afterwards would point orig at the trampoline and cause
+        // infinite recursion when the hook calls through to the "real" function.
+        {
+          HMODULE eatModule = module ? module : it->second.module;
+          if(eatModule)
+          {
+            for(FunctionHook &hook : it->second.FunctionHooks)
+            {
+              if(hook.orig && *hook.orig == NULL)
+                *hook.orig = GetProcAddress(eatModule, hook.function.c_str());
+            }
+            for(FunctionHook &hook : it->second.FunctionHooks)
+              ApplyEATHook(hook, eatModule);
+          }
+        }
+
         if(it->second.module == NULL)
         {
           it->second.module = module;

@@ -324,6 +324,76 @@ private:
     return ret;
   }
 
+  // process names we never inject into. These are NVIDIA / AMD / Windows helper processes that
+  // games or graphics drivers spawn behind the scenes; injecting renderdoc into them is pointless
+  // and (worse) they steal the well-known target-control port (38921+), causing the real game to
+  // get a "remote busy" handshake or WSAECONNREFUSED. Anything matching any of these substrings is
+  // skipped.
+  static bool IsBlacklistedChild(const rdcstr &lower)
+  {
+    static const char *kBlacklist[] = {
+        // NVIDIA driver / overlay / telemetry helpers
+        "nvidia-smi.exe",
+        "nvngx_update.exe",
+        "nvcontainer.exe",
+        "nvtelemetry",
+        "nvbackend.exe",
+        "nvdisplay.container.exe",
+        "nvbroadcast",
+        "nvcplui.exe",
+        "nvprofileupdater",
+        "geforceexperience",
+        "nvidia share.exe",
+        "nvidia web helper.exe",
+
+        // AMD driver helpers
+        "amdrsserv.exe",
+        "amdrsservext64.exe",
+        "atieclxx.exe",
+        "atiesrxx.exe",
+        "radeonsoftware.exe",
+        "radeonsettings.exe",
+        "cncmd.exe",
+
+        // Intel driver helpers
+        "igfxext.exe",
+        "igfxem.exe",
+        "igfxhk.exe",
+        "igfxtray.exe",
+
+        // generic OS helpers that occasionally get spawned through CreateProcess in the game
+        "conhost.exe",
+        "werfault.exe",
+        "wermgr.exe",
+        "dllhost.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "tasklist.exe",
+        "wmic.exe",
+        "where.exe",
+        "find.exe",
+        "findstr.exe",
+
+        // crash / dump tools
+        "dumpsys.exe",
+        "procdump.exe",
+        "procdump64.exe",
+        "crashpad_handler.exe",
+        "crashreporter.exe",
+    };
+
+    for(const char *bad : kBlacklist)
+    {
+      if(lower.contains(bad))
+        return true;
+    }
+
+    return false;
+  }
+
   static bool ShouldInject(LPCWSTR lpApplicationName, LPCWSTR lpCommandLine)
   {
     if(!RenderDoc::Inst().GetCaptureOptions().hookIntoChildren)
@@ -337,8 +407,14 @@ private:
     {
       rdcstr app = strlower(StringFormat::Wide2UTF8(lpApplicationName));
 
-      if(app.contains("renderdoccmd.exe") || app.contains("qrenderdoc.exe"))
+      if(app.contains("vgamerenderdoccmd.exe") || app.contains("qvgamerenderdoc.exe"))
       {
+        inject = false;
+      }
+
+      if(inject && IsBlacklistedChild(app))
+      {
+        RDCLOG("Skipping injection into blacklisted helper process: %s", app.c_str());
         inject = false;
       }
     }
@@ -346,8 +422,14 @@ private:
     {
       rdcstr cmd = strlower(StringFormat::Wide2UTF8(lpCommandLine));
 
-      if(cmd.contains("renderdoccmd.exe") || cmd.contains("qrenderdoc.exe"))
+      if(cmd.contains("vgamerenderdoccmd.exe") || cmd.contains("qvgamerenderdoc.exe"))
       {
+        inject = false;
+      }
+
+      if(inject && IsBlacklistedChild(cmd))
+      {
+        RDCLOG("Skipping injection into blacklisted helper command: %s", cmd.c_str());
         inject = false;
       }
     }

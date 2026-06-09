@@ -249,6 +249,101 @@ extern "C" __declspec(dllexport) void __cdecl INTERNAL_ApplyEnvMods(void *ignore
   Process::ApplyEnvironmentModification();
 }
 
+// Thread-hijacking (SetThreadContext) DLL injection.
+//
+// Instead of CreateRemoteThread (which kernel-level anti-cheat such as ACE/CrashSight
+// commonly monitors), we hijack an existing thread of the target process: suspend it,
+// redirect its RIP to a small shellcode stub that calls LoadLibraryW(dllPath) and then
+// jumps back to the original RIP, then resume it. This is far stealthier because no new
+// remote thread is created.
+//
+// NOTE: this relies on the target being created CREATE_SUSPENDED (as RunProcess does), so
+// the main thread is the natural hijack target and no real work has run yet.
+
+// Forward declaration - definition appears below (used to wait for the dll to actually load).
+uintptr_t FindRemoteDLL(DWORD pid, rdcstr libName);
+
+static HANDLE FindMainThread(DWORD pid)
+{
+  HANDLE hThreadSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if(hThreadSnap == INVALID_HANDLE_VALUE)
+  {
+    RDCERR("Couldn't create thread snapshot: %u", GetLastError());
+    return NULL;
+  }
+
+  THREADENTRY32 te32;
+  RDCEraseEl(te32);
+  te32.dwSize = sizeof(THREADENTRY32);
+
+  HANDLE hThread = NULL;
+
+  if(Thread32First(hThreadSnap, &te32))
+  {
+    do
+    {
+      if(te32.th32OwnerProcessID == pid)
+      {
+        // first thread belonging to the process is the main thread for a freshly created
+        // (suspended) process
+        hThread = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME |
+                                 THREAD_QUERY_INFORMATION,
+                             FALSE, te32.th32ThreadID);
+        break;
+      }
+    } while(Thread32Next(hThreadSnap, &te32));
+  }
+
+  CloseHandle(hThreadSnap);
+
+  if(hThread == NULL)
+    RDCERR("Couldn't find/open main thread for process %u: %u", pid, GetLastError());
+
+  return hThread;
+}
+
+// Fallback CreateRemoteThread injection used by InjectDLL() when the target's main thread is not
+// suspended (e.g. attaching to an already-running process via "Inject into Process"). Returns true
+// if the dll was loaded into the target.
+//
+// This path cannot wrap an already-created D3D12 device/swapchain: by the time we attach, the game
+// has long since called CreateDevice and cached function pointers. So even though the dll loads,
+// frame capture (F12) will not work in the typical case. We provide it anyway so attach-injection
+// at least completes and the user can verify hooks are installed for any LATE re-creation paths
+// (alt-tab, HDR toggle, device removed recovery, etc.).
+static bool InjectDLLViaCreateRemoteThread(HANDLE hProcess, void *loadLibraryW,
+                                           const wchar_t *dllPath, size_t dllPathBytes)
+{
+  void *remoteMem = VirtualAllocEx(hProcess, NULL, dllPathBytes, MEM_COMMIT | MEM_RESERVE,
+                                   PAGE_READWRITE);
+  if(!remoteMem)
+  {
+    RDCERR("CreateRemoteThread fallback: VirtualAllocEx failed: %u", GetLastError());
+    return false;
+  }
+
+  if(!WriteProcessMemory(hProcess, remoteMem, dllPath, dllPathBytes, NULL))
+  {
+    RDCERR("CreateRemoteThread fallback: WriteProcessMemory failed: %u", GetLastError());
+    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+    return false;
+  }
+
+  HANDLE hRemoteThread = CreateRemoteThread(hProcess, NULL, 1024 * 1024U,
+                                            (LPTHREAD_START_ROUTINE)loadLibraryW, remoteMem, 0, NULL);
+  if(!hRemoteThread)
+  {
+    RDCERR("CreateRemoteThread fallback: CreateRemoteThread failed: %u", GetLastError());
+    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+    return false;
+  }
+
+  WaitForSingleObject(hRemoteThread, INFINITE);
+  CloseHandle(hRemoteThread);
+  VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+  return true;
+}
+
 void InjectDLL(HANDLE hProcess, rdcwstr libName)
 {
   wchar_t dllPath[MAX_PATH + 1] = {0};
@@ -262,38 +357,249 @@ void InjectDLL(HANDLE hProcess, rdcwstr libName)
     return;
   }
 
-  void *remoteMem =
-      VirtualAllocEx(hProcess, NULL, sizeof(dllPath), MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-  if(remoteMem)
+  void *loadLibraryW = (void *)GetProcAddress(kernel32, "LoadLibraryW");
+  if(loadLibraryW == NULL)
   {
-    BOOL success = WriteProcessMemory(hProcess, remoteMem, (void *)dllPath, sizeof(dllPath), NULL);
-    if(success)
-    {
-      HANDLE hThread = CreateRemoteThread(
-          hProcess, NULL, 1024 * 1024U,
-          (LPTHREAD_START_ROUTINE)GetProcAddress(kernel32, "LoadLibraryW"), remoteMem, 0, NULL);
-      if(hThread)
-      {
-        WaitForSingleObject(hThread, INFINITE);
-        CloseHandle(hThread);
-      }
-      else
-      {
-        RDCERR("Couldn't create remote thread for LoadLibraryW: %u", GetLastError());
-      }
-    }
-    else
-    {
-      RDCERR("Couldn't write remote memory %p with dllPath '%ls': %u", remoteMem, dllPath,
-             GetLastError());
-    }
+    RDCERR("Couldn't find LoadLibraryW in kernel32.dll");
+    return;
+  }
 
-    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
-  }
-  else
+  DWORD pid = GetProcessId(hProcess);
+  if(pid == 0)
   {
-    RDCERR("Couldn't allocate remote memory for DLL '%ls': %u", libName.c_str(), GetLastError());
+    RDCERR("Couldn't get pid from process handle: %u", GetLastError());
+    return;
   }
+
+  HANDLE hThread = FindMainThread(pid);
+  if(hThread == NULL)
+    return;
+
+  // Detect whether the target was created CREATE_SUSPENDED (the launch path) or is an
+  // already-running process we're attaching to (the "Inject into Process" path). The thread
+  // hijack technique below only works on a suspended thread - patching RIP of a thread that's
+  // already running won't redirect execution (the thread isn't waiting at a context-restore
+  // boundary), and would corrupt the running stack frame even if it did.
+  //
+  // SuspendThread returns the previous suspend count: 0 means the thread was running, >0 means
+  // it was already suspended. We immediately resume our extra suspend regardless, then branch.
+  DWORD prevSuspendCount = SuspendThread(hThread);
+  if(prevSuspendCount == (DWORD)-1)
+  {
+    RDCERR("SuspendThread failed: %u", GetLastError());
+    CloseHandle(hThread);
+    return;
+  }
+  // undo the suspend we just added so we leave the suspend count exactly as we found it
+  ResumeThread(hThread);
+
+  if(prevSuspendCount == 0)
+  {
+    // Already-running process: the thread-hijack path is unsafe here. Fall back to
+    // CreateRemoteThread which doesn't touch the main thread.
+    RDCLOG(
+        "Target main thread is already running (pid=%u) - using CreateRemoteThread fallback "
+        "instead of thread hijack. Frame capture may not work for an already-initialised "
+        "graphics device, but the dll will load.",
+        pid);
+
+    CloseHandle(hThread);
+
+    if(!InjectDLLViaCreateRemoteThread(hProcess, loadLibraryW, dllPath, sizeof(dllPath)))
+    {
+      RDCERR("CreateRemoteThread fallback failed for pid %u", pid);
+    }
+    return;
+  }
+
+  // The target's main thread is already suspended (the process was created CREATE_SUSPENDED).
+  // We do NOT add another suspend - that would require an extra resume to actually run. We grab
+  // its context, redirect RIP to our shellcode, then issue a single ResumeThread so the shellcode
+  // runs (loading the dll) and finally jumps back to the original entry point, letting the game
+  // continue normally.
+  CONTEXT ctx = {0};
+  ctx.ContextFlags = CONTEXT_FULL;
+  if(!GetThreadContext(hThread, &ctx))
+  {
+    RDCERR("GetThreadContext failed: %u", GetLastError());
+    CloseHandle(hThread);
+    return;
+  }
+
+  uint64_t origRip = ctx.Rip;
+
+  // allocate remote memory for: [dll path string][shellcode]
+  const size_t pathBytes = sizeof(dllPath);
+  // shellcode is small; reserve a generous page
+  const size_t shellcodeMax = 256;
+  const size_t totalSize = pathBytes + shellcodeMax;
+
+  BYTE *remoteMem = (BYTE *)VirtualAllocEx(hProcess, NULL, totalSize, MEM_COMMIT | MEM_RESERVE,
+                                           PAGE_EXECUTE_READWRITE);
+  if(remoteMem == NULL)
+  {
+    RDCERR("Couldn't allocate remote memory for injection: %u", GetLastError());
+    CloseHandle(hThread);
+    return;
+  }
+
+  BYTE *remotePath = remoteMem;
+  BYTE *remoteCode = remoteMem + pathBytes;
+
+  // write the dll path
+  if(!WriteProcessMemory(hProcess, remotePath, dllPath, pathBytes, NULL))
+  {
+    RDCERR("Couldn't write dll path to remote process: %u", GetLastError());
+    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+    CloseHandle(hThread);
+    return;
+  }
+
+  // Build x64 shellcode that:
+  //   - preserves volatile registers and flags
+  //   - sub rsp, 0x28              (align + shadow space)
+  //   - mov rcx, <remotePath>      (LoadLibraryW arg)
+  //   - mov rax, <LoadLibraryW>
+  //   - call rax
+  //   - add rsp, 0x28
+  //   - restore registers/flags
+  //   - mov rax, <origRip>; jmp rax
+  //
+  // We save rax/rcx/rdx/r8/r9/r10/r11 and flags around the call so resuming the original
+  // code at origRip sees an unmodified register state (the original code hasn't run yet,
+  // but this keeps things safe regardless).
+  BYTE sc[256];
+  size_t o = 0;
+
+#define SC_EMIT1(a) \
+  do                \
+  {                 \
+    sc[o++] = (a);  \
+  } while(0)
+#define SC_EMITU64(v)                            \
+  do                                             \
+  {                                              \
+    uint64_t _v = (uint64_t)(v);                 \
+    for(int _i = 0; _i < 8; _i++)                \
+      sc[o++] = (BYTE)((_v >> (_i * 8)) & 0xFF); \
+  } while(0)
+
+  // pushfq
+  SC_EMIT1(0x9C);
+  // push rax / rcx / rdx / r8 / r9 / r10 / r11
+  SC_EMIT1(0x50);    // push rax
+  SC_EMIT1(0x51);    // push rcx
+  SC_EMIT1(0x52);    // push rdx
+  SC_EMIT1(0x41);
+  SC_EMIT1(0x50);    // push r8
+  SC_EMIT1(0x41);
+  SC_EMIT1(0x51);    // push r9
+  SC_EMIT1(0x41);
+  SC_EMIT1(0x52);    // push r10
+  SC_EMIT1(0x41);
+  SC_EMIT1(0x53);    // push r11
+
+  // sub rsp, 0x28  (shadow space + 16-byte alignment)
+  SC_EMIT1(0x48);
+  SC_EMIT1(0x83);
+  SC_EMIT1(0xEC);
+  SC_EMIT1(0x28);
+
+  // mov rcx, <remotePath>
+  SC_EMIT1(0x48);
+  SC_EMIT1(0xB9);
+  SC_EMITU64((uint64_t)remotePath);
+
+  // mov rax, <LoadLibraryW>
+  SC_EMIT1(0x48);
+  SC_EMIT1(0xB8);
+  SC_EMITU64((uint64_t)loadLibraryW);
+
+  // call rax
+  SC_EMIT1(0xFF);
+  SC_EMIT1(0xD0);
+
+  // add rsp, 0x28
+  SC_EMIT1(0x48);
+  SC_EMIT1(0x83);
+  SC_EMIT1(0xC4);
+  SC_EMIT1(0x28);
+
+  // pop r11 / r10 / r9 / r8 / rdx / rcx / rax (reverse order)
+  SC_EMIT1(0x41);
+  SC_EMIT1(0x5B);    // pop r11
+  SC_EMIT1(0x41);
+  SC_EMIT1(0x5A);    // pop r10
+  SC_EMIT1(0x41);
+  SC_EMIT1(0x59);    // pop r9
+  SC_EMIT1(0x41);
+  SC_EMIT1(0x58);    // pop r8
+  SC_EMIT1(0x5A);    // pop rdx
+  SC_EMIT1(0x59);    // pop rcx
+  SC_EMIT1(0x58);    // pop rax
+  // popfq
+  SC_EMIT1(0x9D);
+
+  // mov rax, <origRip>
+  SC_EMIT1(0x48);
+  SC_EMIT1(0xB8);
+  SC_EMITU64(origRip);
+  // jmp rax
+  SC_EMIT1(0xFF);
+  SC_EMIT1(0xE0);
+
+#undef SC_EMIT1
+#undef SC_EMITU64
+
+  RDCASSERT(o <= shellcodeMax);
+
+  if(!WriteProcessMemory(hProcess, remoteCode, sc, o, NULL))
+  {
+    RDCERR("Couldn't write shellcode to remote process: %u", GetLastError());
+    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+    CloseHandle(hThread);
+    return;
+  }
+
+  FlushInstructionCache(hProcess, remoteCode, o);
+
+  // redirect execution to our shellcode
+  ctx.Rip = (DWORD64)remoteCode;
+  ctx.ContextFlags = CONTEXT_FULL;
+  if(!SetThreadContext(hThread, &ctx))
+  {
+    RDCERR("SetThreadContext failed: %u", GetLastError());
+    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+    CloseHandle(hThread);
+    return;
+  }
+
+  // Resume the thread so the shellcode runs (loads the dll) and then jumps back to the original
+  // entry point. The target was created CREATE_SUSPENDED with a suspend count of 1, so this single
+  // resume brings it to 0 and the shellcode executes. The outer ResumeThread in the caller becomes
+  // a harmless no-op (the thread is already running).
+  ResumeThread(hThread);
+
+  // wait for the module to actually appear before returning, so callers that immediately
+  // do FindRemoteDLL/InjectFunctionCall see it loaded. We poll for the module.
+  {
+    rdcstr base = get_basename(strlower(StringFormat::Wide2UTF8(libName.c_str())));
+    bool loaded = false;
+    for(int i = 0; i < 200 && !loaded; i++)    // up to ~10s
+    {
+      if(FindRemoteDLL(pid, base) != 0)
+        loaded = true;
+      else
+        Sleep(50);
+    }
+    if(!loaded)
+      RDCERR("Injected module '%ls' did not appear in target after thread hijack", libName.c_str());
+  }
+
+  // intentionally leak remoteMem in the target: the shellcode/path live there and freeing
+  // immediately could race the loader. It's a tiny allocation.
+
+  CloseHandle(hThread);
 }
 
 uintptr_t FindRemoteDLL(DWORD pid, rdcstr libName)
