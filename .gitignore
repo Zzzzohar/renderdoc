@@ -48,3 +48,28 @@ qrenderdoc/3rdparty/pyside
 .DS_Store
 plugins-*/
 __pycache__
+
+# tools/ contains source-controlled scripts (e.g. inject_my_ue.bat) and a README.
+# user-private state files and any build artifacts the user may have copied next
+# to the script for local convenience must NOT be committed.
+/tools/game_path.txt
+/tools/vgamerenderdoc.dll
+/tools/vgamerenderdoccmd.exe
+/tools/vgamerenderdocshim64.dll
+/tools/qvgamerenderdoc.exe
+/tools/Qt5*.dll
+/tools/d3dcompiler_47.dll
+/tools/dbghelp.dll
+/tools/symsrv.dll
+/tools/python36*
+/tools/_ctypes.pyd
+/tools/qtplugins/
+
+# JetBrains IDE config (Rider / CLion / IntelliJ etc.) - per-developer, not source.
+.idea/
+
+# ad-hoc test scaffolding files that may end up at the repo root during debugging
+/fake_inject_test*.cpp
+/fake_inject_test*.h
+/fake_injector.exe
+
